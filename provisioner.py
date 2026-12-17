@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Bounty-Provisioner v2.0
+Bounty-Provisioner v2.1
 Provisiona uma estacao de trabalho de Bug Bounty em Debian/Ubuntu/Kali.
 
 Melhorias sobre a v1.0:
@@ -31,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 HOME = Path.home()
 BOUNTY_DIR = Path(os.environ.get("BOUNTY_DIR") or HOME / "bounty")
@@ -138,7 +138,8 @@ GO_TOOLS = (
     + _go(
         "Fuzzing / Parametros / XSS",
         ("github.com/ffuf/ffuf/v2@latest", "ffuf"),
-        "github.com/ffuf/pencode@latest",
+        # o pacote main fica em cmd/pencode (a raiz do modulo nao e um comando)
+        ("github.com/ffuf/pencode/cmd/pencode@latest", "pencode"),
         ("github.com/OJ/gobuster/v3@latest", "gobuster"),
         "github.com/tomnomnom/gf@latest",
         "github.com/tomnomnom/qsreplace@latest",
@@ -147,7 +148,6 @@ GO_TOOLS = (
         "github.com/ferreiraklet/airixss@latest",
         ("github.com/hahwul/dalfox/v2@latest", "dalfox"),
         "github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@latest",
-        "github.com/kleiton0x00/ppmap@latest",
         "github.com/takshal/freq@latest",
     )
     # --- Scanning de vulnerabilidades ----------------------------------------
@@ -169,9 +169,8 @@ GO_TOOLS = (
         "github.com/musana/mx-takeover@latest",
         "github.com/utkusen/socialhunter@latest",
         "github.com/sa7mon/s3scanner@latest",
-        ("github.com/trufflesecurity/trufflehog/v3@latest", "trufflehog"),
-        "github.com/Brosck/mantra@latest",
-        "github.com/deletescape/goop@latest",
+        # o go.mod declara o caminho em minusculas; "Brosck" quebra o go install
+        "github.com/brosck/mantra@latest",
     )
     # --- OSINT / Infra --------------------------------------------------------
     + _go(
@@ -215,11 +214,32 @@ PYTHON_TOOLS = [
     ("git+https://github.com/devanshbatham/paramspider.git", "paramspider"),
 ]
 
+# Ferramentas Go que NAO instalam com `go install` (go.mod antigo ou sem go.mod).
+# Sao compiladas a partir do repo, num diretorio temporario, com ajustes minimos.
+# (binario, repo, comandos go de preparo -- rodados antes do `go build`)
+SOURCE_BUILDS = (
+    # sem go.mod; chromedp >= 0.10 mudou a API de Evaluate -> fixa a 0.9.5
+    ("ppmap", "https://github.com/kleiton0x00/ppmap.git",
+     (("mod", "init", "ppmap"), ("get", "github.com/chromedp/chromedp@v0.9.5"), ("mod", "tidy"))),
+    # go.mod declara go 1.14, mas o codigo usa generics (go >= 1.18)
+    ("goop", "https://github.com/deletescape/goop.git",
+     (("mod", "edit", "-go=1.21"), ("mod", "tidy"))),
+)
+
+# Ferramentas instaladas a partir do binario oficial da release, com SHA256 verificado.
+# trufflehog v3 nao instala mais via `go install` (o go.mod usa diretivas replace).
+RELEASE_BINARIES = ("trufflehog", "findomain")
+
 APT_PACKAGES = [
     "python3", "python3-pip", "python3-venv", "pipx", "git", "curl", "wget",
     "jq", "unzip", "zip", "make", "gcc", "build-essential", "libpcap-dev",
-    "libssl-dev", "pkg-config", "chromium", "nmap", "whois", "dnsutils", "cargo",
+    "libssl-dev", "pkg-config", "nmap", "whois", "dnsutils", "cargo",
 ]
+
+# Navegador headless (gowitness, ppmap...). Instalado a parte e sem derrubar os
+# outros pacotes: no Debian/Kali o pacote e `chromium`; no Ubuntu ele nao existe
+# e o `chromium-browser` instala o snap.
+BROWSER_PACKAGES = ("chromium", "chromium-browser")
 
 
 # --------------------------------------------------------------------------- #
@@ -457,6 +477,69 @@ def ensure_go():
     return True
 
 
+def github_latest_release(repo):
+    """JSON da ultima release de `repo` (owner/name) pela API publica do GitHub, ou None."""
+    success, out, _ = run(
+        ["curl", "-fsSL", "-H", "Accept: application/vnd.github+json",
+         f"https://api.github.com/repos/{repo}/releases/latest"], timeout=120)
+    if not success or not out.strip():
+        return None
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) and data.get("tag_name") else None
+
+
+def release_asset(release, name):
+    """(url, sha256 ou None) do asset `name`. O sha256 vem do campo `digest` da API."""
+    for asset in (release or {}).get("assets", []):
+        if asset.get("name") == name:
+            digest = asset.get("digest") or ""
+            sha = digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else None
+            return asset.get("browser_download_url"), sha
+    return None, None
+
+
+def checksum_for(checksums_text, filename):
+    """Procura `filename` num arquivo de checksums no formato `<sha256>  <arquivo>`."""
+    for line in (checksums_text or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == filename:
+            return parts[0].lower()
+    return None
+
+
+def go_arch(machine=None):
+    return {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "armv6l"}.get(
+        machine or platform.machine(), "amd64")
+
+
+def trufflehog_asset_names(tag, machine=None):
+    """(tarball, arquivo de checksums) da release `tag` (ex.: v3.100.1)."""
+    version = tag.lstrip("v")
+    return (f"trufflehog_{version}_linux_{go_arch(machine)}.tar.gz",
+            f"trufflehog_{version}_checksums.txt")
+
+
+def findomain_asset_name(machine=None):
+    """Nome do zip do Findomain para a arquitetura, ou None se nao houver binario."""
+    return {"x86_64": "findomain-linux.zip", "aarch64": "findomain-aarch64.zip"}.get(
+        machine or platform.machine())
+
+
+def download_verified(url, expected_sha, dest: Path):
+    """Baixa `url` para `dest` e confere o SHA256. Sem checksum => recusa."""
+    if not url or not expected_sha:
+        return False
+    if not run(["curl", "-fsSL", "-o", str(dest), url], timeout=1800)[0]:
+        return False
+    if sha256_file(dest) != expected_sha:
+        err(f"  SHA256 de {dest.name} nao confere -- descartado.")
+        return False
+    return True
+
+
 def preflight(stages):
     """Valida o ambiente antes de comecar. Retorna False se for impossivel seguir."""
     info("Preflight do ambiente...")
@@ -481,7 +564,7 @@ def preflight(stages):
         return False
 
     if stages["external"] and not shutil.which("cargo"):
-        warn("`cargo` ausente -- o fallback de compilacao do Findomain nao estara disponivel.")
+        warn("`cargo` ausente -- sem fallback de compilacao do Findomain se o binario falhar.")
 
     ok("Preflight concluido.")
     return True
@@ -516,6 +599,19 @@ def prepare_system():
     else:
         err("Alguns pacotes apt falharam -- veja o log.")
         track("apt packages", "failed")
+
+    if any(shutil.which(b) for b in ("chromium", "chromium-browser", "google-chrome")):
+        print(f"    {C.DIM}[=] navegador headless (ja presente){C.RESET}")
+        track("chromium", "skipped")
+    else:
+        for package in BROWSER_PACKAGES:
+            if run(sudo_wrap(["apt-get", "install", "-y", package]), extra_env=apt_env, timeout=1800)[0]:
+                ok(f"Navegador headless instalado ({package}).")
+                track("chromium", "installed")
+                break
+        else:
+            warn("Chromium indisponivel via apt -- gowitness/ppmap nao terao navegador.")
+            track("chromium", "failed")
 
     if shutil.which("pipx"):
         run(["pipx", "ensurepath", "--force"])
@@ -610,6 +706,7 @@ def link_go_bins():
         if run(sudo_wrap(["ln", "-sf", str(path), str(target)]), timeout=60)[0]:
             linked += 1
     ok(f"{linked} binario(s) linkado(s) em {LOCAL_BIN}.")
+    warn_if_home_closed()
 
 
 def install_python_tools(force):
@@ -630,6 +727,38 @@ def install_python_tools(force):
         success, _, error = run(cmd, timeout=1200)
         print(f"    {mark(success)} {binary} {C.DIM}{'' if success else last_line(error)}{C.RESET}")
         track(binary, "installed" if success else "failed")
+
+    link_pipx_bins()
+
+
+def link_pipx_bins():
+    """Symlink das ferramentas pipx (~/.local/bin) em /usr/local/bin.
+
+    Assim outros usuarios (ex.: o usuario de um bot) e servicos systemd, cujo PATH
+    nao inclui ~/.local/bin, encontram as ferramentas.
+    """
+    pipx_bin = Path(os.environ.get("PIPX_BIN_DIR") or HOME / ".local" / "bin")
+    linked = 0
+    for _, binary in PYTHON_TOOLS:
+        path = pipx_bin / binary
+        target = LOCAL_BIN / binary
+        if not path.exists() or (target.is_symlink() and target.resolve() == path.resolve()):
+            continue
+        if run(sudo_wrap(["ln", "-sf", str(path), str(target)]), timeout=60)[0]:
+            linked += 1
+    ok(f"{linked} ferramenta(s) pipx linkada(s) em {LOCAL_BIN}.")
+    warn_if_home_closed()
+
+
+def warn_if_home_closed():
+    """Os symlinks em /usr/local/bin apontam para a home: outros usuarios precisam atravessa-la."""
+    try:
+        mode = HOME.stat().st_mode
+    except OSError:
+        return
+    if not mode & 0o001:
+        warn(f"{HOME} nao e atravessavel por outros usuarios: so voce executa as ferramentas.")
+        warn(f"Para liberar outros usuarios (ex.: um bot) sem permitir listar a pasta: chmod o+x {HOME}")
 
 
 def install_external_tools(update):
@@ -673,44 +802,12 @@ def install_external_tools(update):
     if venv_py.exists():
         print(f"    {C.DIM}Rode LinkFinder/SecretFinder com: {venv_py} <script.py>{C.RESET}")
 
-    # --- Findomain: binario oficial, cargo como fallback ---------------------
-    if shutil.which("findomain") and not update:
-        print(f"    {C.DIM}[=] findomain (ja presente){C.RESET}")
-        track("findomain", "skipped")
-    else:
-        info("  Findomain: baixando o binario oficial...")
-        base = "https://github.com/findomain/findomain/releases/latest/download"
-        tmpdir = Path(tempfile.mkdtemp(prefix="bounty-findomain-"))
-        zip_path = tmpdir / "findomain-linux.zip"
-        bin_path = tmpdir / "findomain"
-        try:
-            success = run(["curl", "-fsSL", "-o", str(zip_path), f"{base}/findomain-linux.zip"], timeout=900)[0]
-            if success:
-                success = run(["unzip", "-o", str(zip_path), "-d", str(tmpdir)], timeout=300)[0]
-            # A release publica findomain-linux.zip.sha256. Mesma postura do Go:
-            # sem checksum verificado, nao instalamos o binario (cai no fallback cargo).
-            if success:
-                ok_sum, expected_raw, _ = run(
-                    ["curl", "-fsSL", f"{base}/findomain-linux.zip.sha256"], timeout=120)
-                expected = expected_raw.split()[0].strip().lower() if ok_sum and expected_raw.strip() else ""
-                if not expected:
-                    err("  Checksum do Findomain indisponivel -- abortando o binario oficial.")
-                    success = False
-                elif sha256_file(zip_path) != expected:
-                    err("  SHA256 do Findomain nao confere -- abortando o binario oficial.")
-                    success = False
-                else:
-                    ok("  SHA256 do Findomain verificado.")
-            if success:
-                run(["chmod", "+x", str(bin_path)], timeout=60)
-                success = run(sudo_wrap(["mv", str(bin_path), str(LOCAL_BIN / "findomain")]), timeout=60)[0]
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        if not success and shutil.which("cargo"):
-            warn("  Binario indisponivel -- compilando com cargo (demora).")
-            success = run(["cargo", "install", "findomain"], timeout=3600)[0]
-        print(f"    {mark(success)} findomain")
-        track("findomain", "installed" if success else "failed")
+    # --- Binarios oficiais de release (SHA256 verificado) ---------------------
+    install_trufflehog(update)
+    install_findomain(update)
+
+    # --- Ferramentas Go compiladas a partir do repo --------------------------
+    install_source_builds(update)
 
     # --- MassDNS -------------------------------------------------------------
     if shutil.which("massdns") and not update:
@@ -756,6 +853,108 @@ def install_external_tools(update):
     if have("nuclei"):
         info("  Atualizando templates do nuclei...")
         run([shutil.which("nuclei") or str(GO_BIN / "nuclei"), "-update-templates", "-silent"], timeout=1800)
+
+
+def install_trufflehog(update):
+    if shutil.which("trufflehog") and not update:
+        print(f"    {C.DIM}[=] trufflehog (ja presente){C.RESET}")
+        track("trufflehog", "skipped")
+        return
+    info("  trufflehog: baixando o binario oficial...")
+    success = False
+    release = github_latest_release("trufflesecurity/trufflehog")
+    tmpdir = Path(tempfile.mkdtemp(prefix="bounty-trufflehog-"))
+    try:
+        if release:
+            tarball, sums = trufflehog_asset_names(release["tag_name"])
+            sums_url, _ = release_asset(release, sums)
+            url, digest = release_asset(release, tarball)
+            ok_sums, sums_text, _ = run(["curl", "-fsSL", sums_url], timeout=120) if sums_url else (False, "", "")
+            expected = digest or (checksum_for(sums_text, tarball) if ok_sums else None)
+            archive = tmpdir / tarball
+            success = download_verified(url, expected, archive)
+            if success:
+                success = run(["tar", "-xzf", str(archive), "-C", str(tmpdir), "trufflehog"], timeout=300)[0]
+            if success:
+                success = run(sudo_wrap(["install", "-m", "755", str(tmpdir / "trufflehog"),
+                                         str(LOCAL_BIN / "trufflehog")]), timeout=60)[0]
+        else:
+            err("  Nao foi possivel consultar a release do trufflehog (API do GitHub).")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print(f"    {mark(success)} trufflehog")
+    track("trufflehog", "installed" if success else "failed")
+
+
+def install_findomain(update):
+    if shutil.which("findomain") and not update:
+        print(f"    {C.DIM}[=] findomain (ja presente){C.RESET}")
+        track("findomain", "skipped")
+        return
+    info("  Findomain: baixando o binario oficial...")
+    success = False
+    asset = findomain_asset_name()
+    release = github_latest_release("Findomain/Findomain") if asset else None
+    tmpdir = Path(tempfile.mkdtemp(prefix="bounty-findomain-"))
+    try:
+        if release:
+            url, digest = release_asset(release, asset)
+            if url and not digest:
+                # Releases antigas nao tem `digest` na API: tenta o .sha256 publicado ao lado.
+                ok_sum, raw, _ = run(["curl", "-fsSL", f"{url}.sha256"], timeout=120)
+                digest = raw.split()[0].lower() if ok_sum and raw.strip() else None
+            if not digest:
+                err("  Checksum do Findomain indisponivel -- o binario oficial nao sera usado.")
+            zip_path = tmpdir / asset
+            success = download_verified(url, digest, zip_path)
+            if success:
+                success = run(["unzip", "-o", str(zip_path), "-d", str(tmpdir)], timeout=300)[0]
+            if success:
+                success = run(sudo_wrap(["install", "-m", "755", str(tmpdir / "findomain"),
+                                         str(LOCAL_BIN / "findomain")]), timeout=60)[0]
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if not success and shutil.which("cargo"):
+        # O findomain nao esta publicado no crates.io: compila direto do repositorio.
+        warn("  Binario indisponivel -- compilando com cargo a partir do GitHub (demora).")
+        success = run(["cargo", "install", "--locked", "--git",
+                       "https://github.com/Findomain/Findomain.git", "findomain"], timeout=3600)[0]
+        if success:
+            cargo_bin = HOME / ".cargo" / "bin" / "findomain"
+            run(sudo_wrap(["ln", "-sf", str(cargo_bin), str(LOCAL_BIN / "findomain")]), timeout=60)
+    print(f"    {mark(success)} findomain")
+    track("findomain", "installed" if success else "failed")
+
+
+def install_source_builds(update):
+    exe = go_exe()
+    if not shutil.which(exe) and not Path(exe).exists():
+        warn("  Go ausente -- rode --go antes para compilar ppmap/goop.")
+        for binary, _, _ in SOURCE_BUILDS:
+            track(binary, "failed")
+        return
+    GO_BIN.mkdir(parents=True, exist_ok=True)
+    for binary, repo, prep in SOURCE_BUILDS:
+        if have(binary) and not update:
+            print(f"    {C.DIM}[=] {binary} (ja presente){C.RESET}")
+            track(binary, "skipped")
+            continue
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"bounty-{binary}-"))
+        src = tmpdir / binary
+        try:
+            success = run(["git", "clone", "--depth", "1", repo, str(src)], timeout=900)[0]
+            for step in prep:
+                if not success:
+                    break
+                success = run([exe, *step], cwd=src, extra_env={"GO111MODULE": "on"}, timeout=1800)[0]
+            if success:
+                success = run([exe, "build", "-o", str(GO_BIN / binary), "."], cwd=src, timeout=1800)[0]
+            if success:
+                run(sudo_wrap(["ln", "-sf", str(GO_BIN / binary), str(LOCAL_BIN / binary)]), timeout=60)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        print(f"    {mark(success)} {binary} {C.DIM}(compilado do repo){C.RESET}")
+        track(binary, "installed" if success else "failed")
 
 
 def download_wordlists(update):
@@ -808,7 +1007,10 @@ def list_tools():
         print("  " + ", ".join(sorted(binaries)))
     print(f"\n{C.CYAN}Python (pipx){C.RESET} ({len(PYTHON_TOOLS)})")
     print("  " + ", ".join(sorted({b for _, b in PYTHON_TOOLS})))
-    print(f"\n{C.BOLD}Total Go: {len(GO_TOOLS)}{C.RESET}\n")
+    print(f"\n{C.CYAN}Externas (--external){C.RESET}")
+    print("  " + ", ".join(sorted({b for b, _, _ in SOURCE_BUILDS} | set(RELEASE_BINARIES)
+                                  | {"LinkFinder", "SecretFinder", "massdns", "gf patterns"})))
+    print(f"\n{C.BOLD}Total Go (go install): {len(GO_TOOLS)}{C.RESET}\n")
 
 
 # --------------------------------------------------------------------------- #

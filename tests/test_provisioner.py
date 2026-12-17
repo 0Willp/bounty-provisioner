@@ -236,3 +236,85 @@ def test_path_exports_appends_to_existing_rc_without_duplicating(monkeypatch, tm
     assert text.count("# >>> bounty-provisioner >>>") == 1
     # Como um rc ja existia, o fallback nao deve criar ~/.profile.
     assert not (tmp_path / ".profile").exists()
+
+
+# --------------------------------------------------------------------------- #
+# v2.1 -- releases verificadas, builds a partir do repo, apt sem chromium
+# --------------------------------------------------------------------------- #
+def test_apt_packages_do_not_include_chromium():
+    # `chromium` nao existe no Ubuntu: na linha unica do apt ele derrubava tudo.
+    assert "chromium" not in provisioner.APT_PACKAGES
+    assert provisioner.BROWSER_PACKAGES[0] == "chromium"
+
+
+def test_broken_go_install_tools_left_the_go_catalog():
+    binaries = {t.binary for t in provisioner.GO_TOOLS}
+    for name in ("ppmap", "goop", "trufflehog"):
+        assert name not in binaries
+    built = {b for b, _, _ in provisioner.SOURCE_BUILDS}
+    assert {"ppmap", "goop"} <= built
+    assert "trufflehog" in provisioner.RELEASE_BINARIES
+
+
+def test_go_catalog_module_path_fixes():
+    modules = {t.binary: t.module for t in provisioner.GO_TOOLS}
+    assert modules["pencode"] == "github.com/ffuf/pencode/cmd/pencode@latest"
+    assert modules["mantra"] == "github.com/brosck/mantra@latest"
+
+
+def test_release_asset_reads_sha256_digest():
+    release = {"tag_name": "v1", "assets": [
+        {"name": "a.zip", "browser_download_url": "https://x/a.zip", "digest": "sha256:ABC"},
+        {"name": "b.zip", "browser_download_url": "https://x/b.zip"},
+    ]}
+    assert provisioner.release_asset(release, "a.zip") == ("https://x/a.zip", "abc")
+    assert provisioner.release_asset(release, "b.zip") == ("https://x/b.zip", None)
+    assert provisioner.release_asset(release, "c.zip") == (None, None)
+    assert provisioner.release_asset(None, "a.zip") == (None, None)
+
+
+def test_checksum_for_parses_goreleaser_format():
+    text = "aaa  trufflehog_3.1.0_linux_arm64.tar.gz\nBBB *trufflehog_3.1.0_linux_amd64.tar.gz\n"
+    assert provisioner.checksum_for(text, "trufflehog_3.1.0_linux_amd64.tar.gz") == "bbb"
+    assert provisioner.checksum_for(text, "nope.tar.gz") is None
+
+
+def test_trufflehog_asset_names_per_arch():
+    assert provisioner.trufflehog_asset_names("v3.100.1", "x86_64") == (
+        "trufflehog_3.100.1_linux_amd64.tar.gz", "trufflehog_3.100.1_checksums.txt")
+    assert provisioner.trufflehog_asset_names("v3.100.1", "aarch64")[0].endswith("linux_arm64.tar.gz")
+
+
+def test_findomain_asset_name_unknown_arch_is_none():
+    assert provisioner.findomain_asset_name("x86_64") == "findomain-linux.zip"
+    assert provisioner.findomain_asset_name("riscv64") is None
+
+
+def test_download_verified_refuses_without_checksum(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(provisioner, "run", lambda *a, **k: calls.append(a) or (True, "", ""))
+    assert provisioner.download_verified("https://x/a", None, tmp_path / "a") is False
+    assert calls == []  # nem baixa
+
+
+def test_download_verified_rejects_wrong_digest(monkeypatch, tmp_path):
+    dest = tmp_path / "a"
+
+    def fake_run(cmd, **_):
+        dest.write_bytes(b"conteudo")
+        return True, "", ""
+
+    monkeypatch.setattr(provisioner, "run", fake_run)
+    monkeypatch.setattr(provisioner, "err", lambda *_: None)
+    assert provisioner.download_verified("https://x/a", "0" * 64, dest) is False
+    good = provisioner.sha256_file(dest)
+    assert provisioner.download_verified("https://x/a", good, dest) is True
+
+
+def test_github_latest_release_handles_errors(monkeypatch):
+    monkeypatch.setattr(provisioner, "run", lambda *a, **k: (True, "not json", ""))
+    assert provisioner.github_latest_release("o/r") is None
+    monkeypatch.setattr(provisioner, "run", lambda *a, **k: (True, '{"message": "rate limit"}', ""))
+    assert provisioner.github_latest_release("o/r") is None
+    monkeypatch.setattr(provisioner, "run", lambda *a, **k: (True, '{"tag_name": "v1", "assets": []}', ""))
+    assert provisioner.github_latest_release("o/r")["tag_name"] == "v1"
